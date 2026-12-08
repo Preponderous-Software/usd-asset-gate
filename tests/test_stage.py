@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import types
 
 import pytest
 
+from usd_asset_gate import stage as stage_module
 from usd_asset_gate.stage import (
     AssetContext,
     capture_native_stderr,
+    normalize_diagnostic,
     open_stage,
     read_usda_text,
     tf_error_messages,
@@ -118,3 +121,112 @@ def test_usda_prim_line_ignores_comments_strings_metadata_and_asset_paths():
     assert usda_prim_line(TRICKY, "/Fake") is None
     assert usda_prim_line(TRICKY, "/Commented") is None
     assert usda_prim_line(TRICKY, "/Root/Nope") is None
+
+
+def test_capture_native_stderr_runs_uncaptured_when_fd_2_cannot_be_duplicated(monkeypatch):
+    def no_dup(fd):
+        raise OSError("no usable fd 2")
+
+    # Only the module's own ``os`` reference is replaced, so pytest's capture is untouched.
+    monkeypatch.setattr(stage_module, "os", types.SimpleNamespace(dup=no_dup))
+    sink = ["earlier"]
+    ran = []
+    with capture_native_stderr(sink):
+        ran.append(True)
+    assert ran == [True]  # the block still runs
+    assert sink == ["earlier"]  # and nothing is captured
+
+
+def test_tf_error_messages_join_the_lines_of_one_error_and_keep_inner_quotes():
+    exc = Exception(
+        "\n\tError in 'Open' at line 5 in file layer.cpp : 'It's broken\n   on two lines  '\n"
+    )
+    assert tf_error_messages(exc) == ["It's broken on two lines"]
+
+
+def test_normalize_diagnostic_drops_every_address_and_nothing_else():
+    assert normalize_diagnostic("stage @a.usda@ <0x1f> and @b.usda@ <0xAbC9>)") == (
+        "stage @a.usda@ and @b.usda@)"
+    )
+    # Not a hex address, or not preceded by a space: left alone.
+    assert normalize_diagnostic("value <0xZZ> kept") == "value <0xZZ> kept"
+    assert normalize_diagnostic("joined<0x1f>") == "joined<0x1f>"
+    assert normalize_diagnostic("no address here") == "no address here"
+
+
+def test_stats_are_computed_once_and_cached(monkeypatch):
+    from pxr import Usd, UsdUtils
+
+    stage = Usd.Stage.CreateInMemory()
+    stage.DefinePrim("/Root", "Xform")
+    stage.DefinePrim("/Root/Looks", "Scope")
+    calls = []
+    real = UsdUtils.ComputeUsdStageStats
+
+    def counting(s):
+        calls.append(s)
+        return real(s)
+
+    monkeypatch.setattr(UsdUtils, "ComputeUsdStageStats", counting)
+    ctx = AssetContext(path="mem.usda", abs_path="mem.usda", stage=stage)
+    first = ctx.stats
+    assert ctx.stats is first
+    assert len(calls) == 1
+    assert first["totalPrimCount"] == 2
+    assert first["primary"]["primCountsByType"]["Xform"] == 1
+
+
+def test_asset_contexts_do_not_share_diagnostics():
+    a = AssetContext(path="a.usda", abs_path="a.usda")
+    b = AssetContext(path="b.usda", abs_path="b.usda")
+    a.diagnostics.append("warning")
+    assert b.diagnostics == []
+    assert a.stage is None
+
+
+def test_read_usda_text_short_empty_and_directory_paths(tmp_path):
+    short = tmp_path / "short.usda"
+    short.write_bytes(b"#usda")  # shorter than the 8-byte header read
+    assert read_usda_text(str(short)) == "#usda"
+
+    empty = tmp_path / "empty.usda"
+    empty.write_bytes(b"")
+    assert read_usda_text(str(empty)) is None
+
+    assert read_usda_text(str(tmp_path)) is None  # a directory: OSError is swallowed
+
+
+def test_usda_prim_line_returns_none_when_the_parent_has_no_body():
+    text = '#usda 1.0\n\ndef "A"\n'
+    assert usda_prim_line(text, "/A") == 3
+    assert usda_prim_line(text, "/A/B") is None
+
+
+def test_usda_prim_line_stops_at_an_unterminated_triple_quoted_string():
+    text = (
+        "#usda 1.0\n"
+        'def "A"\n'
+        "{\n"
+        '    string doc = """never closed\n'
+        '    def "B"\n'
+        "    {\n"
+        "    }\n"
+        "}\n"
+    )
+    assert usda_prim_line(text, "/A") == 2
+    assert usda_prim_line(text, "/A/B") is None  # "B" is inside the string
+
+
+def test_usda_prim_line_reads_the_name_past_type_and_inline_metadata():
+    text = (
+        "#usda 1.0\n"
+        'def Xform "Root" (kind = "component")\n'
+        "{\n"
+        '    def Mesh "Body" (prepend apiSchemas = ["MaterialBindingAPI"])\n'
+        "    {\n"
+        "    }\n"
+        "}\n"
+    )
+    assert usda_prim_line(text, "/Root") == 2
+    assert usda_prim_line(text, "/Root/Body") == 4
+    assert usda_prim_line(text, "/Root/Body.points") == 4
